@@ -20,6 +20,7 @@
 """
 import http.server
 import atexit
+import shutil
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import traceback
 
 PORT = int(os.environ.get("BRIDGE_PORT", "3457"))
 BIND = os.environ.get("BRIDGE_BIND", "127.0.0.1")
@@ -37,7 +39,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 HERE = os.path.dirname(os.path.abspath(__file__))
 SMTC_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "smtc.ps1")
 CONTROL_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "smtc-control.ps1")
+MODE_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "mode.cjs")
+PLAY_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "play.cjs")
 PS_EXE = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+NODE_EXE = shutil.which("node") or r"C:\Program Files\nodejs\node.exe"
 
 # 「正在播放」依赖 Windows 的 SMTC（系统媒体会话）。Linux/macOS 上这部分不可用：
 # 卡片（推荐/歌单/搜歌）照常工作，只有歌词和控制条不出现。
@@ -107,17 +112,79 @@ def upstream(path, timeout=12):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = json.loads(resp.read().decode("utf-8", "replace"))
-            if isinstance(body, dict) and body.get("code") == 405:
+            # 上游偶尔会回一个 JSON 数组或字符串（限流页、错误页就是这样）。
+            # 以前原样返回，调用方一律 body.get(...) -> 'str' object has no
+            # attribute 'get'，整个 resolve 崩掉、封面和歌词一起丢。
+            if not isinstance(body, dict):
+                return {"code": -2, "error": "non-dict response",
+                        "raw": str(body)[:200]}
+            if body.get("code") == 405:
                 _cooldown[key] = time.time() + 300
                 log("[netease] 405 限流，该端点冷静 300 秒:", key)
             return body
     except urllib.error.HTTPError as e:
         try:
-            return json.loads(e.read().decode("utf-8", "replace"))
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            return body if isinstance(body, dict) else {"code": e.code, "error": f"HTTP {e.code}"}
         except Exception:
             return {"code": e.code, "error": f"HTTP {e.code}"}
     except Exception as e:
         return {"code": -1, "error": str(e)}
+
+
+def run_mode(arg=None):
+    """读/切播放模式（交给 scripts/mode.cjs 走 CDP）。
+
+    播放模式是客户端内部状态：没有 API、配置文件里也没有，只能点它自己的按钮。
+    每次调用启一个 node（约 200~400ms），这点延迟对"用户按一下"完全够用，
+    不值得为它常驻一个 CDP 连接。
+    """
+    cmd = [NODE_EXE, MODE_SCRIPT]
+    if arg:
+        cmd.append(arg)
+    try:
+        # 不能用 text=True：Windows 上它会按 GBK 解码，而 node 输出的是 UTF-8
+        # （模式名是中文），解码失败会让 stdout 变成 None，看起来像"没输出"。
+        r = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        lines = (r.stdout or "").strip().splitlines()
+        if not lines:
+            return {"ok": False, "error": "no-output",
+                    "detail": (r.stderr or "")[:200]}
+        return json.loads(lines[-1])
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": "mode-helper-failed", "detail": str(e)}
+
+
+def run_play(title, artist="", context="", query_text="", index="", total=""):
+    """在客户端里播放（play.cjs 先开对列表再点歌，队列才不会跑偏）。"""
+    cmd = [NODE_EXE, PLAY_SCRIPT]
+    if title:
+        cmd += ["--title", title]
+    if artist:
+        cmd += ["--artist", artist]
+    if context:
+        cmd += ["--context", context]
+    if query_text:
+        cmd += ["--query", query_text]
+    if index:
+        cmd += ["--index", str(index)]
+    if total:
+        cmd += ["--total", str(total)]
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=45,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        lines = (r.stdout or "").strip().splitlines()
+        if not lines:
+            return {"ok": False, "error": "no-output",
+                    "detail": (r.stderr or "")[:200]}
+        return json.loads(lines[-1])
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": "play-helper-failed", "detail": str(e)}
 
 
 def https(url):
@@ -255,6 +322,15 @@ class Smtc:
         # 面板会一直显示"没在播"，而且从外面看不出原因）。
         while not self._stop:
             try:
+                # 重连前先收掉上一个子进程：stdout 断掉时 PowerShell 可能还活着，
+                # 直接再 spawn 一个就会出现两个轮询进程（实测泄漏过，每个每小时都吃 CPU）
+                prev = getattr(self, 'proc', None)
+                if prev is not None and prev.poll() is None:
+                    try:
+                        prev.terminate()
+                        prev.wait(timeout=2)
+                    except Exception:  # noqa: BLE001
+                        pass
                 proc = self._spawn()
                 if proc is None:
                     time.sleep(3)
@@ -342,8 +418,26 @@ class Volume:
 
     def __init__(self):
         self.proc = None
-        self.seq = 0
+        self.seq = self._resume_seq()
         self.lock = threading.Lock()
+        # 用户最后一次通过界面设定的音量；换歌补写用（客户端换歌会重建会话）
+        self.target = None
+        self.last_app = "cloudmusic"
+        self.last_track = None
+
+    @staticmethod
+    def _resume_seq():
+        """从命令文件接着数，而不是从 0 重新数。
+
+        daemon 手里的 lastSeq 是文件里的值；bridge 重启后若从 0 发号，新的 seq
+        会比 daemon 记住的小，真值被当成过期命令直接丢掉 —— 表现就是"重启之后
+        第一次调音量没反应"。接着上一号往下发就不会有这个问题。
+        """
+        try:
+            with open(VOLUME_CMD, encoding="utf-8") as f:
+                return int(json.load(f).get("seq") or 0)
+        except (OSError, ValueError, TypeError):
+            return 0
 
     def start(self):
         if not IS_WINDOWS:
@@ -352,9 +446,17 @@ class Volume:
             if self.proc and self.proc.poll() is None:
                 return
             try:
+                if cdp_available():
+                    # 客户端带调试端口：直接改它自己的音量，UI 与会话都不再打架
+                    cmd = [NODE_EXE, VOL_CDP_SCRIPT,
+                           "--state=%s" % VOLUME_STATE, "--cmd=%s" % VOLUME_CMD,
+                           "--port=%d" % VOL_CDP_PORT, "--parent=%d" % os.getpid()]
+                else:
+                    cmd = [PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", VOLUME_SCRIPT,
+                           "-Action", "daemon", "-StatePath", VOLUME_STATE, "-CmdPath", VOLUME_CMD,
+                           "-ParentPid", str(os.getpid())]
                 self.proc = subprocess.Popen(
-                    [PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", VOLUME_SCRIPT,
-                     "-Action", "daemon", "-StatePath", VOLUME_STATE, "-CmdPath", VOLUME_CMD, "-ParentPid", str(os.getpid())],
+                    cmd,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
@@ -362,6 +464,28 @@ class Volume:
             except Exception as e:  # noqa: BLE001
                 log("[volume] spawn failed:", e)
                 self.proc = None
+
+    def restore_target(self):
+        """bridge 重启后从状态文件恢复目标音量，否则换歌补写要等用户再动一次滑块。"""
+        snap = self.snapshot()
+        if snap and isinstance(snap.get("volume"), int):
+            self.target = int(snap["volume"])
+            log("[volume] target restored:", self.target)
+
+
+    def reapply_for_track(self, track_key, app):
+        """换歌时补写用户设的音量（只在换歌那一刻写一次，不持续强写）。"""
+        if self.target is None:
+            return
+        with self.lock:
+            if track_key == self.last_track:
+                return
+            self.last_track = track_key
+        try:
+            self.set(self.target, app or self.last_app)
+            log("[volume] track changed -> reapply", self.target, track_key)
+        except Exception as e:  # noqa: BLE001
+            log("[volume] reapply failed:", e)
 
     def set(self, percent, app):
         self.start()
@@ -371,7 +495,12 @@ class Volume:
                 # 谎报成功比报错更糟：滑块会停在新位置而实际音量没动
                 return False
             self.seq += 1
-            payload = {"seq": self.seq, "app": app, "set": int(percent)}
+            self.target = int(percent)
+            self.last_app = app or self.last_app
+            # ts 是真正的排序键：seq 只是进程内计数，bridge 重启就归零，而守护
+            # 进程记着上一次的值 —— 一旦归零，后面所有命令都会被当成"过期"丢掉。
+            payload = {"seq": self.seq, "ts": int(time.time() * 1000),
+                       "app": app, "set": int(percent)}
             try:
                 tmp = VOLUME_CMD + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
@@ -383,6 +512,14 @@ class Volume:
                 return False
 
     def snapshot(self):
+        # 同一台机器上可能残留着 CDP 助手的旧写手；CDP 没启用时不采信它的输出，
+        # 否则界面会时不时跳到它那份"客户端音量"读数上。
+        if not cdp_available():
+            try:
+                if json.loads(open(VOLUME_STATE, encoding="utf-8").read()).get("source") == "cdp":
+                    return None
+            except (OSError, ValueError):
+                return None
         try:
             with open(VOLUME_STATE, encoding="utf-8") as f:
                 return json.load(f)
@@ -769,6 +906,9 @@ def _library_build():
         if not uid:
             _library["cool"] = time.time() + 300
             return {}
+        # 之前这里直接用了 body 却没赋值：uid 一恢复就会 NameError，歌单索引
+        # 永远建不起来（封面临时靠搜索兜底，命中率差一截）。
+        body = upstream("/api/user/playlist?uid=%s&limit=100&offset=0" % uid)
         if body.get("code") == 405:
             _library["cool"] = time.time() + 300
             return _library["map"] or {}
@@ -836,8 +976,10 @@ def _resolve_full(title, artist):
     else:
         confident = True
     if sid:
-        lyrics_for(sid)
+        # 先取时长/封面：进度条和总时长只依赖它，用户对它的延迟最敏感
+        # （实测先跑歌词会让 endMs 拖到 7 秒才出现，进度条整段卡住）。
         detail_for(sid)
+        lyrics_for(sid)
     return sid, confident
 
 
@@ -845,7 +987,10 @@ def _resolve_worker(title, artist, key):
     try:
         _resolve_full(title, artist)
     except Exception as e:  # noqa: BLE001
-        log("[resolve] failed:", e)
+        # 只打 message 定位不到位置（历史上就因此猜错过两次）；把最后两帧带上。
+        tb = traceback.format_exc().strip().splitlines()
+        where = " <- ".join(line.strip() for line in tb[-3:-1])
+        log("[resolve] failed:", e, "|", where)
     finally:
         with _resolving_lock:
             _resolving.pop(key, None)
@@ -1055,6 +1200,25 @@ def duration_for(song_id):
 # ────────────────────────────── 音量 / 唤起客户端 ──────────────────────────────
 VOLUME_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "volume.ps1")
 
+# 客户端带 --remote-debugging-port 启动时，可以直接改它自己的音量（GUI 与客户端一致、
+# 换歌不回弹）。没开端口就退回下面 volume.ps1 那套"按应用会话音量"的方案。
+VOL_CDP_SCRIPT = os.path.join(HERE, "dsh-netease", "scripts", "vol-cdp.cjs")
+VOL_CDP_PORT = int(os.environ.get("NETEASE_CDP_PORT") or 9222)
+
+
+def cdp_available(timeout=0.6):
+    """调试端口是否可达（决定走客户端音量还是会话音量）。"""
+    # 默认关闭：客户端不同界面模式下音量控件的可达性不一致，先用稳的会话音量方案。
+    # 想试客户端音量（两端一致、换歌不回弹）就设 NETEASE_CDP=1 并让客户端带调试端口启动。
+    if (os.environ.get("NETEASE_CDP") or "").strip() not in ("1", "true", "yes"):
+        return False
+    try:
+        import urllib.request as _u
+        _u.urlopen("http://127.0.0.1:%d/json/version" % VOL_CDP_PORT, timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
 _VOL_PROC = (("cloudmusic", "cloudmusic"), ("qqmusic", "QQMusic"), ("spotify", "Spotify"),
              ("msedge", "msedge"), ("chrome", "chrome"), ("firefox", "firefox"), ("brave", "brave"))
 
@@ -1125,6 +1289,13 @@ def handle(path, query):
         if not snap:
             return 200, {"playing": False, "idle": True,
                          "reason": "smtc-unsupported" if not IS_WINDOWS else "nothing-playing"}
+        # 换歌时补写一次用户设的音量：客户端换歌会重建音频会话，新会话按它自己的
+        # 默认值起，界面设过的音量就会被冲掉（只在换歌那一刻写一次，不持续强写）。
+        try:
+            VOL.reapply_for_track((snap.get("title") or "") + "|" + (snap.get("artist") or ""),
+                                  volume_target(snap))
+        except Exception:  # noqa: BLE001
+            pass
         sid, confident, lib_cover = None, False, ""
         lines = []
         if COOKIE_RAW:
@@ -1142,6 +1313,15 @@ def handle(path, query):
         # 同样只读缓存：/_dur_cache 由后台 worker 填，没填上就先不补（下一轮就有了）。
         if sid:
             cached = _dur_cache.get(sid)
+            if not cached and not snap.get("endMs"):
+                # 切歌瞬间后台可能还没轮到这一步；这里同步补一次（单个上游请求，
+                # 正常 ~200ms），比让进度条空等好几秒划算得多。失败会写入短 TTL
+                # 的空缓存，不会每轮都去打上游。
+                try:
+                    detail_for(sid)
+                except Exception:  # noqa: BLE001
+                    pass
+                cached = _dur_cache.get(sid)
             info = cached[0] if cached else {}
             if not snap.get("endMs"):
                 snap["endMs"] = (info or {}).get("ms") or 0
@@ -1162,6 +1342,50 @@ def handle(path, query):
     if path == "/seek":
         ms = (query.get("ms") or ["0"])[0]
         return 200, control("seek", int(float(ms)))
+
+    if path == "/play":
+        # 真正让客户端播放某首歌：协议唤起做不到（实测 orpheus://song/<id>
+        # 不论带不带 autoplay 都只切页面、不切歌），只能像人一样操作 UI。
+        # context 决定"先在客户端打开哪个列表"——它决定了播放队列，
+        # 不先开对列表，下一首就会跑到搜索结果里去。
+        title = (query.get("title") or [""])[0].strip()
+        artist = (query.get("artist") or [""])[0].strip()
+        ctx = (query.get("context") or [""])[0].strip()
+        q = (query.get("query") or [""])[0].strip()
+        # index/total 用来算"这首歌在列表里排第几"，好一次滚到位，
+        # 不用靠反复滚动逼近（深位置原来要 12 秒）。
+        idx = (query.get("index") or [""])[0].strip()
+        total = (query.get("total") or [""])[0].strip()
+        if not (title or q):
+            return 400, {"ok": False, "error": "no-query"}
+        res = run_play(title, artist, ctx, q, idx, total)
+        # 校验：UI 自动化的"点了"不等于"切歌了"（虚拟滚动时双击会落空，
+        # 但事件已经发出去了）。这里自己看一眼 SMTC，别给前端假成功。
+        # 用轮询而不是死等：通常 200ms 内就切过去了，死等 1 秒白等。
+        if res.get("ok") and title:
+            key = _norm(title)
+            verified = False
+            for _ in range(15):
+                time.sleep(0.1)
+                snap = SMTC.snapshot() or {}
+                got = snap.get("title") or ""
+                if got and (_norm(got) in key or key in _norm(got)):
+                    verified = True
+                    break
+            res["verified"] = verified
+            if not verified:
+                res["actual"] = (SMTC.snapshot() or {}).get("title") or ""
+        return 200, res
+
+    if path == "/mode":
+        # 播放模式是客户端内部状态：没有 API、没有配置文件，只能点它自己的按钮。
+        # 实际动作交给 scripts/mode.cjs（CDP），这里只做参数翻译和结果透传。
+        if (query.get("next") or ["0"])[0] == "1":
+            return 200, run_mode("--next")
+        want = (query.get("value") or [""])[0].strip()
+        if want:
+            return 200, run_mode("--set=" + want)
+        return 200, run_mode()
 
     if path == "/volume":
         if not IS_WINDOWS:
@@ -1309,11 +1533,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class Threaded(http.server.ThreadingHTTPServer):
     daemon_threads = True
+    # Windows lets a second socket share a port when SO_REUSEADDR is set, so a
+    # duplicate bridge would bind silently and then race this one over the volume
+    # command/state files. Refuse to share: the second instance dies at bind time.
+    allow_reuse_address = False
 
 
 if __name__ == "__main__":
     _load_cache()
+    # 音量助手可能换了实现（CDP / 会话音量），清掉上一次留下的状态文件，
+    # 否则新守护还没写之前，界面会显示上一个实现的陈旧读数。
+    try:
+        if not cdp_available():
+            os.remove(VOLUME_STATE)
+    except OSError:
+        pass
     threading.Thread(target=_flush_loop, daemon=True).start()
+    # 预热歌单索引：不预热的话它只在"解析一首缓存里没有的新歌"时才被动构建，
+    # 而当前歌往往已在缓存里，于是索引永远不建、封面只能靠搜索兜底（命中率差）。
+    threading.Thread(target=_library_index, daemon=True).start()
+    VOL.restore_target()
     SMTC.start()
     log(f"[bridge] started http://{BIND}:{PORT} cookie={'yes' if COOKIE_RAW else 'NO'}")
     print(f"[bridge] http://{BIND}:{PORT}  cookie={'yes' if COOKIE_RAW else 'NO'}", flush=True)

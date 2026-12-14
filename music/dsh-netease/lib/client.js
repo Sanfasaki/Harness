@@ -141,6 +141,12 @@ window.__ModuleLoader__.load({
       play: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
       pause: '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>',
       vol: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M3 10v4h4l5 4V6L7 10H3zm13.5 2a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg>',
+      // 播放模式：顺序 / 列表循环 / 单曲循环 / 随机
+      // 随机用 Material 的 shuffle 路径（自己手画的箭头比例会歪）。
+      modeOrder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h11v2H4zm0 5h11v2H4zm0 5h11v2H4zM19 5l2 3h-4z"/></svg>',
+      modeLoop: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7 7h9v3l4-4-4-4v3H5v7h2zm10 10H8v-3l-4 4 4 4v-3h11v-7h-2z"/></svg>',
+      modeSingle: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M7 7h9v3l4-4-4-4v3H5v7h2zm10 10H8v-3l-4 4 4 4v-3h11v-7h-2z"/><path d="M11 10h2v6h-2z"/></svg>',
+      modeShuffle: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>',
     };
 
     function apply(ctx) {
@@ -157,11 +163,12 @@ window.__ModuleLoader__.load({
       var live = null, lvTitle = null, lvArtist = null, lvBody = null, lvToggle = null;
       var lvTrack = null, lvFill = null, lvTime = null, lvPlayBtn = null;
       var volPop = null, lvVol = null, lvVolPct = null;
+      var lvModeBtn = null, modeValue = "loop";
       var fabCover = null;
       var collapsed = false;
       var lastNow = null;
       var lastLyricKey = "";
-      var pollTimer = null, tickTimer = null;
+      var pollTimer = null, tickTimer = null, modeTimer = null;
 
       // ── 数据 ──
       function bridge(path) {
@@ -260,7 +267,7 @@ window.__ModuleLoader__.load({
         backWrap.appendChild(crumbEl);
 
         bodyEl = el("div", "dsh-ne-body");
-        var foot = el("div", "dsh-ne-foot", "点歌名会在网易云客户端里播放");
+        var foot = el("div", "dsh-ne-foot", "点歌名会在客户端里搜索并播放（约 2 秒）");
 
         panel.appendChild(head);
         panel.appendChild(tabs);
@@ -292,7 +299,7 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function songRow(s) {
+      function songRow(s, context, index, total) {
         var row = el("div", "dsh-ne-row");
         var img = el("img", "dsh-ne-cover");
         img.referrerPolicy = "no-referrer";
@@ -305,26 +312,41 @@ window.__ModuleLoader__.load({
         row.appendChild(meta);
         row.addEventListener("click", function () {
           if (!s.id) return;
-          // 交给 bridge 在主机侧唤起：它优先用 orpheus:// 打开桌面客户端，
-          // 协议不可用再退回网页。浏览器直接跳 orpheus:// 会被拦或被问一次。
-          bridge("/open?song=" + encodeURIComponent(s.id)).then(function (out) {
-            if (out.body && out.body.ok === false) {
+          // 真播放：客户端没有播放 API、orpheus:// 也只切页面，所以由 bridge 驱动 UI。
+          // context 决定"先在客户端打开哪个列表"——队列跟着它走；不传 context 时
+          // 会退化成搜索，队列就变成搜索结果列表了。
+          var ctx = context || "";
+          function fallback() {
+            bridge("/open?song=" + encodeURIComponent(s.id)).then(function (out) {
+              if (out.body && out.body.ok === false) {
+                window.open("https://music.163.com/#/song?id=" + s.id, "_blank", "noopener");
+              }
+            }).catch(function () {
               window.open("https://music.163.com/#/song?id=" + s.id, "_blank", "noopener");
-            }
-          }).catch(function () {
-            window.open("https://music.163.com/#/song?id=" + s.id, "_blank", "noopener");
+            });
+          }
+          var old = row.className;
+          row.className = old + " dsh-ne-row-busy";
+          bridge("/play?title=" + encodeURIComponent(s.name || "") +
+                 "&artist=" + encodeURIComponent(s.artists || "") +
+                 "&context=" + encodeURIComponent(ctx) +
+                 "&index=" + (typeof index === "number" ? index : "") +
+                 "&total=" + (typeof total === "number" ? total : "")).then(function (out) {
+            if (!out.body || out.body.ok === false) fallback();
+          }).catch(fallback).then(function () {
+            row.className = old;
           });
         });
         return row;
       }
 
-      function renderSongs(songs) {
+      function renderSongs(songs, context) {
         bodyEl.innerHTML = "";
         if (!songs || !songs.length) {
           hint("这里没有内容。");
           return;
         }
-        songs.forEach(function (s) { bodyEl.appendChild(songRow(s)); });
+        songs.forEach(function (s, i) { bodyEl.appendChild(songRow(s, context, i, songs.length)); });
       }
 
       function renderPlaylists(list) {
@@ -360,7 +382,7 @@ window.__ModuleLoader__.load({
             hint("歌单拉取失败（" + out.status + "）。");
             return;
           }
-          renderSongs(out.body.songs || []);
+          renderSongs(out.body.songs || [], "playlist:" + (p.name || ""));
         }).catch(function () {
           hint("桥未启动。<br>在 netease/ 下运行 <code>python bridge.py</code>");
         });
@@ -385,7 +407,7 @@ window.__ModuleLoader__.load({
             return;
           }
           if (tab === "playlists") renderPlaylists(out.body.playlists || []);
-          else renderSongs(out.body.songs || []);
+          else renderSongs(out.body.songs || [], tab === "daily" ? "daily" : "");
         }).catch(function () {
           if (seq !== reqSeq) return;
           hint("连不上本地桥。<br>在 netease/ 下运行 <code>python bridge.py</code>");
@@ -400,7 +422,7 @@ window.__ModuleLoader__.load({
         bridge("/search?q=" + encodeURIComponent(q) + "&limit=15").then(function (out) {
           if (seq !== reqSeq) return;
           if (out.status !== 200) { hint("搜索失败（" + out.status + "）。"); return; }
-          renderSongs(out.body.songs || []);
+          renderSongs(out.body.songs || [], "");   // 搜索没有列表上下文
         }).catch(function () { hint("搜索请求失败。"); });
       }
 
@@ -464,6 +486,22 @@ window.__ModuleLoader__.load({
         ctl.appendChild(lvPlayBtn);
         ctl.appendChild(next);
 
+        // 播放模式：客户端内部状态，没有 API，靠 bridge 通过 CDP 点它自己的按钮。
+        // 每点一次走一个模式：顺序 → 列表循环 → 单曲循环 → 随机 → 顺序
+        lvModeBtn = el("button", "dsh-ne-lv-btn dsh-ne-mode-btn", "");
+        lvModeBtn.type = "button";
+        lvModeBtn.innerHTML = ICON.modeLoop;
+        lvModeBtn.title = "播放模式";
+        lvModeBtn.addEventListener("click", function (e) {
+          if (e && e.stopPropagation) e.stopPropagation();
+          if (lvModeBtn.disabled) return;
+          lvModeBtn.disabled = true;
+          bridge("/mode?next=1").then(function (out) {
+            if (out.body && out.body.ok && out.body.current) applyMode(out.body.current.mode);
+          }).catch(function () {}).then(function () { lvModeBtn.disabled = false; });
+        });
+        ctl.appendChild(lvModeBtn);
+
         // 音量：一个小喇叭按钮，点一下从上方弹出纵向滑轨。
         // 数据走 bridge 的常驻音量助手（见 bridge.py 的 Volume 类），不再每次起进程。
         var volWrap = el("div", "dsh-ne-vol");
@@ -512,6 +550,33 @@ window.__ModuleLoader__.load({
             lvVol.value = String(b.volume);
             if (lvVolPct) lvVolPct.textContent = b.volume + "%";
           }
+        }).catch(function () {});
+      }
+
+      // ── 播放模式 ──
+      // 客户端的四种模式（aria-label）：order / loop / singleloop / shuffle
+      var MODE_ICON = {
+        order: ICON.modeOrder, loop: ICON.modeLoop,
+        singleloop: ICON.modeSingle, shuffle: ICON.modeShuffle,
+      };
+      var MODE_NAME = {
+        order: "顺序播放", loop: "列表循环",
+        singleloop: "单曲循环", shuffle: "随机播放",
+      };
+
+      function applyMode(mode) {
+        if (!mode) return;
+        modeValue = mode;
+        if (!lvModeBtn) return;
+        lvModeBtn.innerHTML = MODE_ICON[mode] || ICON.modeLoop;
+        lvModeBtn.title = "播放模式：" + (MODE_NAME[mode] || mode) + "（点击切换）";
+        lvModeBtn.setAttribute("data-mode", mode);
+      }
+
+      function loadMode() {
+        bridge("/mode").then(function (out) {
+          var b = out && out.body;
+          if (b && b.ok && b.current) applyMode(b.current.mode);
         }).catch(function () {});
       }
 
@@ -621,13 +686,17 @@ window.__ModuleLoader__.load({
         mount();
         buildLive();
         pollNow();
+        loadMode();                                  // 启动时同步一次客户端当前模式
         pollTimer = setInterval(pollNow, 1000);
         tickTimer = setInterval(updateBar, 250);
+        // 模式不常变，30 秒同步一次足够；每次要起一个 node 走 CDP，别更密。
+        modeTimer = setInterval(loadMode, 30000);
         ctx.effect(function () {
           return function () {
             if (pollTimer) clearInterval(pollTimer);
             if (tickTimer) clearInterval(tickTimer);
-            pollTimer = tickTimer = null;
+            if (modeTimer) clearInterval(modeTimer);
+            pollTimer = tickTimer = modeTimer = null;
             if (root && root.parentNode) root.parentNode.removeChild(root);
             if (live && live.parentNode) live.parentNode.removeChild(live);
             if (styleEl && styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);

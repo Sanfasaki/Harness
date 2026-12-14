@@ -14,8 +14,14 @@ import subprocess
 import sys
 import time
 
+try:
+    import msvcrt  # Windows: cross-process advisory lock for the single-instance guard
+except ImportError:  # pragma: no cover - non-Windows
+    msvcrt = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "keepalive.log")
+LOCK = os.path.join(HERE, "keepalive.lock")
 
 # 跟随当前解释器所在的解释器目录，不写死 C:\Python312——别的机器不一定是那个路径。
 PYTHONW = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
@@ -45,6 +51,30 @@ def alive(port):
         return False
 
 
+def acquire_single_instance():
+    """Hold a cross-process lock so two keepalives cannot both raise services.
+
+    Two keepalives each see "port down" during a restart and each spawn a bridge.
+    On Windows two sockets may share a port when SO_REUSEADDR is set, so the
+    duplicate bridge starts silently and both then fight over the same command
+    and state files - the volume slider stops having any effect. Keep the handle
+    open for the process lifetime: the OS drops the lock when we exit.
+    """
+    if msvcrt is None:
+        return True
+    handle = open(LOCK, "a+")
+    try:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
 def start(script):
     subprocess.Popen(
         [PYTHONW, os.path.join(HERE, script)],
@@ -57,7 +87,11 @@ def start(script):
 
 
 if __name__ == "__main__":
-    log("[keepalive] started")
+    lock = acquire_single_instance()
+    if lock is None:
+        log("[keepalive] another instance is already running, exit")
+        sys.exit(0)
+    log(f"[keepalive] started pid={os.getpid()}")
     while True:
         try:
             for script, port in SERVICES:

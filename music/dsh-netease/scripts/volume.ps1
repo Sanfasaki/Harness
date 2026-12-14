@@ -255,7 +255,10 @@ namespace VolTool
             var list = SessionList(exe);
             if (list.Count > 0)
             {
-                foreach (var one in list) one.SetMasterVolume(lv, ref ctx);
+                // ONLY the primary (live) session. Windows persists the per-app level from
+                // the live session; writing the stale ones made the next track come back at
+                // the app default, which looked like "the client resets my volume".
+                list[0].SetMasterVolume(lv, ref ctx);
                 return "app";
             }
             var ep = Endpoint();
@@ -276,6 +279,7 @@ if ($Action -eq 'daemon') {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     $target = $App
     $lastSeq = -1
+    $lastStamp = 0
     $tick = 3
     $orphanTick = 0
 while ($true) {
@@ -289,8 +293,15 @@ while ($true) {
                 $raw = [IO.File]::ReadAllText($CmdPath, [Text.Encoding]::UTF8)
                 if ($raw) {
                     $cmd = $raw | ConvertFrom-Json
-                    if (($null -ne $cmd.seq) -and ([int]$cmd.seq -gt $lastSeq)) {
-                        $lastSeq = [int]$cmd.seq
+                    # Timestamps are the reliable ordering key: seq is an external
+                    # in-process counter that restarts at 0 when the writer restarts,
+                    # while this process still holds the old larger value - every
+                    $stamp = if ($null -ne $cmd.ts) { [long]$cmd.ts } else { 0 }
+                    $isNew = if ($stamp -gt 0) { $stamp -gt $lastStamp }
+                             else { ($null -ne $cmd.seq) -and ([int]$cmd.seq -gt $lastSeq) }
+                    if ($isNew) {
+                        if ($stamp -gt 0) { $lastStamp = $stamp }
+                        if ($null -ne $cmd.seq) { $lastSeq = [int]$cmd.seq }
                         if ($cmd.app) { $target = [string]$cmd.app }
                         if ($null -ne $cmd.set) {
                             try { $null = [VolTool.Api]::Set($target, [int]$cmd.set) } catch { }
