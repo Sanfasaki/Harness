@@ -36,7 +36,11 @@
 - **Windows 10+ 与 PowerShell 5.1** —— 歌词/进度/音量这一段依赖 SMTC 与 Core Audio，只在 Windows 上有
 - **网易云桌面客户端**（可选但强烈建议）—— `/open` 靠它注册的 `orpheus://` 协议唤起；
   没装客户端时点歌名会退回网页播放页。网页版播歌同样能被 SMTC 读到
-- **Node.js**（只有跑前端冒烟测试 `dsh-netease/test/client-smoke.cjs` 时才需要）
+- **Node.js**（**运行时依赖**）：播放模式与点歌走 CDP，由 `dsh-netease/scripts/mode.cjs`、
+  `play.cjs` 驱动；改前端时跑冒烟测试也需要它
+- **桌面客户端要带调试端口启动**：`cloudmusic.exe --remote-debugging-port=9222`
+  （端口默认 9222，可用 `NETEASE_CDP_PORT` 覆盖）。**播放模式和点歌依赖它**：
+  不带端口时模式按钮点不动、点歌会退回 `/open` 唤起客户端（不切歌）
 
 ---
 
@@ -47,13 +51,14 @@ music/
 ├─ install.ps1            ← 一键装（Windows）
 ├─ start.ps1              ← 前台拉起 server.py（排错用）
 ├─ server.py              ← MCP 服务（第三方 MIT 项目 + 一处本地修改，见下）
-├─ bridge.py              ← 界面数据桥：/now /control /seek /volume /open /playlists /playlist /daily /search /status /health
+├─ bridge.py              ← 界面数据桥：/now /control /seek /volume /open /play /mode /playlists /playlist /daily /search /status /health
 ├─ keepalive.py           ← 守护：每 15 秒探 3456/3457，缺了拉起
 ├─ sync-plugin.ps1        ← 把 dsh-netease/ 部署进 DSH profile
 ├─ register-autostart.ps1 / unregister-autostart.ps1
 ├─ .env.example           ← 复制成 .env 再填 cookie（.env 已被 .gitignore 排除）
 ├─ call.py                ← 命令行调 MCP 工具，排错用
 ├─ take_cookies.py        ← 从 Playwright storageState(`auth.json`) 提取 cookie 写 .env（可选）
+├─ qr_login.py            ← 扫码登录，自动写 .env（cookie 过期时用；会弹出二维码图片）
 ├─ dsh-netease/           ← 插件本体
 │  ├─ package.json        ← dsh.client 声明（platform: web）
 │  ├─ lib/client.js       ← 卡片 + 歌词 + 控制（唯一的浏览器代码）
@@ -61,7 +66,10 @@ music/
 │  ├─ scripts/
 │  │  ├─ smtc.ps1         ← 常驻读 SMTC，写 smtc-state.json
 │  │  ├─ smtc-control.ps1 ← 一次性 播放/暂停/上下首/跳转
-│  │  └─ volume.ps1       ← 常驻调音量（Core Audio / WASAPI，C# 互操作）
+│  │  ├─ volume.ps1       ← 常驻调音量（Core Audio / WASAPI，C# 互操作）
+│  │  ├─ mode.cjs         ← 播放模式（CDP 点客户端按钮：顺序/列表循环/单曲循环/随机/心动）
+│  │  ├─ play.cjs         ← 点歌：按上下文打开列表 → 定位目标行 → 双击（播放队列跟着列表）
+│  │  └─ vol-cdp.cjs      ← 音量 CDP 备选（未激活，`NETEASE_CDP=1` 才走）
 │  └─ test/
 │     └─ client-smoke.cjs ← 最小 DOM 桩真实执行 client.js（改前端后必跑）
 ├─ probe/                 ← 开发期自检脚本（smtc/api/route 探针，非运行依赖）
@@ -130,13 +138,54 @@ python3 bridge.py &
 
 `MUSIC_U` 一般能撑几个月。过期症状：卡片显示「未登录」、工具返回 `301` / `-460`。
 
+**扫码登录（2026-12-14 新）**：`python qr_login.py` —— 走网易云二维码登录接口，
+自动把 cookie/`__csrf` 写进 `.env`；二维码图片会弹出来（`os.startfile`），手机扫码后自动继续。
+过期了不用再手工从 F12 抠 cookie。
+（注意：全流程共 180 秒有效期，过期会自动刷新二维码。）
+
 ---
 
-### 点歌与按钮封面（2026-10-23 / 10-26）
+### 点歌（2026-12-14 改为**真播放**）
 
 | 动作 | 链路 | 说明 |
 |---|---|---|
-| **点一首歌** | 卡片 → `bridge /open?song=<id>` → 主机侧 `os.startfile("orpheus://song/<id>/?autoplay=1")` | 直接唤起**桌面客户端**播放；`orpheus://` 未注册时才退回网页。**不在浏览器里跳 `orpheus://`**——那样会被拦或弹一次确认框 |
+| **点一首歌** | 卡片 → `bridge /play?title=&artist=&context=&index=&total=` → `play.cjs`（CDP） | **先在客户端打开对应列表**（每日推荐 / 歌单），再按序号定位并双击那一行 → **播放队列跟着列表走** |
+| 点歌失败兜底 | `/open?song=<id>` → `orpheus://song/<id>/?autoplay=1` | 只在 `/play` 失败时用；**只唤起客户端、不切歌**（实测 `orpheus://` 带不带 `autoplay` 都只切页面） |
+
+**`context` 的取值**：`daily`（每日推荐）/ `playlist:<列表名>`（歌单；API 名字和客户端侧边栏可能不同，比如
+`<用户名>喜欢的音乐` ↔ `我喜欢的音乐`，`play.cjs` 里做了候选匹配）。
+
+**为什么不是搜索**：搜索播放会把**播放队列换成搜索结果**，下一首就跑到搜索结果里去了。
+所以要先导航到对应列表，再点那一行 —— 这是"队列跟着列表"的关键。
+
+**为什么按序号**：歌单页是 react-virtualized 虚拟滚动（只渲染可视区 ~25 行），深位置的行不在 DOM 里。
+`play.cjs` 用 `headOffset + index × rowHeight` 算出目标位置，滚轮/kick 多轮把目标行逼出来，再双击。
+实测第 1 首到第 89 首耗时持平（3.4–4.6 秒），不再随位置线性变慢。
+
+**已知限制**：没有版权的歌（如周杰伦）搜索索引里没有原版，只能播到翻奏 —— 平台限制，不是桥的问题。
+
+### 播放模式（2026-12-14 加）
+
+客户端底部按钮的 `aria-label` 有五种：
+
+| aria | 中文 | 行为 |
+|---|---|---|
+| `order` | 顺序播放 | 播完停/按顺序 |
+| `loop` | 列表循环 | 列表内循环 |
+| `singleloop` | 单曲循环 | 当前曲循环 |
+| `shuffle` | 随机播放 | 随机 |
+| `heartbeat` | **心动模式** | 按相似歌曲推荐，**不跟列表走** |
+
+面板模式按钮 → `bridge /mode?next=1` → `mode.cjs` 经 CDP 点客户端按钮 → 读回当前模式。
+`/mode?value=loop` 可直接指定。**`heartbeat` 是排查"下一首队列乱跳"的第一个要看的东西**。
+
+> 播放模式是客户端**运行时状态**：没有 API、配置文件里也没有（ini/json/Local Storage 都搜过），
+> 只能点它自己的按钮。SMTC 也不提供播放模式。
+
+### 按钮封面（2026-10-26 定稿）
+
+| 动作 | 链路 | 说明 |
+|---|---|---|
 | **正在播放时右下角变专辑封面** | `/now` 返回 `cover` → 前端给 FAB 加 `has-cover` 类 | 停下或没封面就还原成音符图标。封面来自 `/api/song/detail`，**和时长共用一次请求 + 6 小时缓存** |
 
 > **封面怎么保证对（2026-10-26 定稿）**
@@ -237,6 +286,14 @@ python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:
 # 账号通不通？（这条最关键）
 python call.py daily_recommend
 
+# 播放模式（需客户端带 --remote-debugging-port=9222）
+python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:3457/mode',timeout=10).read().decode())"
+# 期望：{"ok":true,"current":{"mode":"loop","title":"列表循环"}}
+
+# 点歌（带上下文；index 从 0 起，total 是列表长度）
+python -c "import urllib.request,urllib.parse;q=urllib.parse.urlencode({'title':'葬花','artist':'THT','context':'playlist:pianoimmortal喜欢的音乐','index':0,'total':89});print(urllib.request.urlopen('http://127.0.0.1:3457/play?'+q,timeout=60).read().decode())"
+# 期望：{"ok":true,"via":"list-row","context":"...","navigated":"playlist:...","verified":true}
+
 # 改了前端（lib/client.js）之后，先跑这个再刷新页面：
 node dsh-netease/test/client-smoke.cjs
 # 它用最小 DOM 桩真实执行 bundle，断言"歌词面板可见/标题写入/暂停键打对接口"。
@@ -334,7 +391,11 @@ Edge/Chrome 只在开始和 seek 时上报一次 `Position`，之后一直冻结
 `client.js` 是 `if (!lastNow.endMs) return;` —— 没有总时长就直接不画。
 
 **修法**：`bridge.py` 的 `/now` 在 `endMs` 缺失时用歌曲详情接口补
-（`duration_for()`，按 songId 缓存 6 小时）。
+（`detail_for()`，按 songId 缓存 6 小时）。
+
+**2026-12-14 追补**：`detail_for()` 原来排在 `lyrics_for()` 后面，`endMs` 要等歌词查完才到
+（实测 7 秒）；现在**先取时长/封面再做歌词**，`/now` 里还加了同步兜底：`songId` 就绪但时长
+没缓存时当场补一次（一个上游请求，~200ms），切歌后总时长能在 1 秒内到位。
 
 **一个接口坑**：`/api/song/detail?ids=[…]` 返回的时长字段叫 **`duration`**，
 只有 `/api/v3/song/detail?c=[{…}]` 才叫 **`dt`** —— 代码里两个都取，别只认一个。
@@ -356,6 +417,34 @@ Edge/Chrome 只在开始和 seek 时上报一次 `Position`，之后一直冻结
 
 **读日志注意**：`Get-Content bridge.log` 在 PS 5.1 下默认按 ANSI 解码，
 中文会显示成乱码；要看清楚用 `Get-Content bridge.log -Encoding utf8`。
+
+### 坑 9：模式按钮点了没反应 / 点歌总是退回搜索
+
+**症状**：
+
+- 点模式按钮 → 无反应；`/mode` 返回 `{"ok":false,"error":"cdp-unreachable"}` 或 `mode-button-not-found`
+- 点歌 → 能播但**队列不对**；返回里 `"via":"search-row"` 而不是 `"list-row"`
+
+**真因**：客户端没带调试端口启动：`cloudmusic.exe --remote-debugging-port=9222`。
+
+**验证**：
+
+```powershell
+python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:9222/json/list',timeout=5).read())"
+# 打不开 = 调试端口没开
+```
+
+**注意**：这条链路用的是 **CDP（页面内合成鼠标事件）**，不是操作系统级点击 —— 不抢焦点、
+窗口可以最小化；也正因此它依赖 DOM：虚拟列表里没渲染出来的行找不到，`play.cjs` 用
+「`scrollTop` 估算 + kick 多轮」把目标行逼出来。
+
+### 坑 10：下一首不跟着歌单走
+
+**先看播放模式**：`/mode` 返回 `heartbeat`（心动模式）时，客户端按相似歌曲推荐——
+**本来就不跟列表**。切到 `loop`（列表循环）再试。
+
+如果模式是 `loop` 还是乱跳：看 `/play` 返回的 `"via"` —— `"search-row"` 说明它退回了搜索，
+队列自然变成搜索结果（通常是列表导航失败或目标不在该列表里）。
 
 ---
 
